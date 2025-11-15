@@ -1,0 +1,152 @@
+#include <Wire.h>
+
+// -------------------------
+// SETTINGS
+// -------------------------
+const float preset[3] = {91.6, 93.7, 100.8};
+float currentFrequency = 100.8; 
+const unsigned long AUTO_OFF_MS = 1800000; // 30 min
+const int SIGNAL_THRESHOLD = 11; // 0–15, higher = stronger signal required
+
+// -------------------------
+// BUTTON PINS
+// -------------------------
+const int PIN_PRESET1 = 3;
+const int PIN_PRESET2 = 4;
+const int PIN_PRESET3 = 5;
+const int PIN_SCAN    = 2;
+
+// -------------------------
+// SCAN VARIABLES
+// -------------------------
+bool scanning = false;
+float scanFreq = 100.8;
+float bestFreq = 0;
+int bestSignal = 0;
+unsigned long lastScanStep = 0;
+const unsigned long SCAN_DELAY = 15; // ms
+const float SCAN_STEP = 0.01;        // 10 kHz steps for high resolution
+
+// -------------------------
+// TEA5767 RADIO FUNCTIONS
+// -------------------------
+void teaSetFrequency(float freqMHz) {
+  unsigned char data[5];
+  unsigned int pll = (unsigned int)(4 * ((freqMHz * 1000000 + 225000) / 32768.0));
+  data[0] = (pll >> 8) & 0xFF;
+  data[1] = pll & 0xFF;
+  data[2] = 0x10;  // low-side injection
+  data[3] = 0x10;  // volume fixed
+  data[4] = 0x00;
+
+  Wire.beginTransmission(0x60);
+  for (int i = 0; i < 5; i++) Wire.write(data[i]);
+  Wire.endTransmission();
+}
+
+int getSignal() {
+  Wire.requestFrom(0x60, 5);
+  byte b[5];
+  for (int i = 0; i < 5; i++) b[i] = Wire.read();
+  return b[3] >> 4; // 0–15
+}
+
+// -------------------------
+// SNAP TO 0.1 MHz
+// -------------------------
+float snapToTenth(float freq) {
+  return round(freq * 10.0) / 10.0;
+}
+
+// -------------------------
+// SETUP
+// -------------------------
+void setup() {
+  Serial.begin(9600);
+  Wire.begin();
+  delay(100);
+
+  pinMode(PIN_PRESET1, INPUT_PULLUP);
+  pinMode(PIN_PRESET2, INPUT_PULLUP);
+  pinMode(PIN_PRESET3, INPUT_PULLUP);
+  pinMode(PIN_SCAN,    INPUT_PULLUP);
+
+  teaSetFrequency(currentFrequency);
+  Serial.print("Boot frequency: ");
+  Serial.print(currentFrequency, 1);
+  Serial.println(" MHz");
+}
+
+// -------------------------
+// LOOP
+// -------------------------
+void loop() {
+  static unsigned long lastActivity = millis();
+
+  // ----- Auto Off -----
+  if (millis() - lastActivity > AUTO_OFF_MS) {
+    Wire.beginTransmission(0x60);
+    Wire.write(0x80); // mute
+    Wire.endTransmission();
+    while (1); // stop everything
+  }
+
+  // ----- Presets -----
+  for (int i = 0; i < 3; i++) {
+    if (digitalRead(PIN_PRESET1 + i) == LOW) {
+      currentFrequency = preset[i];
+      teaSetFrequency(currentFrequency);
+      delay(30); // small delay for tuner to stabilize
+      int sig = getSignal();
+      Serial.print("Preset ");
+      Serial.print(i + 1);
+      Serial.print(": ");
+      Serial.print(currentFrequency, 1);
+      Serial.print(" MHz, Signal: ");
+      Serial.println(sig);
+      lastActivity = millis();
+      delay(200);
+    }
+  }
+
+  // ----- Start Scan -----
+  if (digitalRead(PIN_SCAN) == LOW && !scanning) {
+    scanning = true;
+    scanFreq = currentFrequency + 0.3; // <- start slightly above current station
+    if (scanFreq > 108.0) scanFreq = 87.5; // wrap-around
+    bestSignal = 0;
+    bestFreq = scanFreq;
+    lastActivity = millis();
+    delay(200); // debounce
+  }
+
+  // ----- High-Resolution Scan Logic -----
+  if (scanning && millis() - lastScanStep > SCAN_DELAY) {
+    lastScanStep = millis();
+
+    scanFreq += SCAN_STEP;
+    if (scanFreq > 108.0) scanFreq = 87.5;
+
+    teaSetFrequency(scanFreq);
+    delay(30); // give TEA5767 time to settle
+    int sig = getSignal();
+
+    // Track strongest signal
+    if (sig > bestSignal) {
+      bestSignal = sig;
+      bestFreq = scanFreq;
+    }
+
+    // Stop scanning when we find a strong station
+    if (bestSignal >= SIGNAL_THRESHOLD) {
+      currentFrequency = snapToTenth(bestFreq) + 0.1; // snap and add 0.1 MHz
+      if (currentFrequency > 108.0) currentFrequency = 87.5; // wrap-around
+      teaSetFrequency(currentFrequency);
+      Serial.print("Found station at: ");
+      Serial.print(currentFrequency, 1);
+      Serial.print(" MHz, Signal: ");
+      Serial.println(bestSignal);
+      scanning = false;
+    }
+  }
+}
